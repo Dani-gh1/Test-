@@ -14,6 +14,8 @@
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const ACT_TTL = 25e3;
   const CHART_LABEL_X = 16;
+  // Balance samples arrive every 30 s while the bot runs; a longer hole means it was offline.
+  const GAP_MS = 5 * 60e3;
   const { money, signed, short } = E.fmt;
   const MINUS = '−';
 
@@ -163,7 +165,11 @@
     if (MODE === 'snapshot') {
       setText(dom.srcNote, 'paper trading · snapshot');
       const sameDay = new Date(S.startedAt).toDateString() === new Date(S.updatedAt).toDateString();
-      setText(dom.footNote, `Snapshot of a paper-trading session on live DexScreener and GeckoTerminal data, ${dayTime(S.startedAt)} to ${sameDay ? hm(S.updatedAt) : dayTime(S.updatedAt)}. No real money or wallets.`);
+      const off = pauses(S.hist);
+      const offNote = off.length
+        ? ` The bot was offline ${off.length === 1 ? 'once' : off.length + ' times'} (${off.map(([a, b]) => dur(b - a)).join(', ')}); the chart squeezes ${off.length === 1 ? 'that pause' : 'those pauses'}, and positions held through one were sold at the price when it came back.`
+        : '';
+      setText(dom.footNote, `Snapshot of a paper-trading session on live DexScreener and GeckoTerminal data, ${dayTime(S.startedAt)} to ${sameDay ? hm(S.updatedAt) : dayTime(S.updatedAt)}.${offNote} No real money or wallets.`);
       dom.newSession.hidden = true;
     } else {
       setText(dom.srcNote, 'paper trading · live data');
@@ -367,6 +373,17 @@
     ctx.closePath();
   }
 
+  // Stretches where the bot was offline, as [from, to] times.
+  function pauses(hist) {
+    const out = [];
+    for (let i = 1; i < hist.length; i++) if (hist[i].t - hist[i - 1].t > GAP_MS) out.push([hist[i - 1].t, hist[i].t]);
+    return out;
+  }
+  const dur = (ms) => {
+    const m = Math.round(ms / 60e3), d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
+    return d ? `${d}d ${h}h` : h ? `${h}h ${m % 60}m` : `${m}m`;
+  };
+
   function drawChart(tSec) {
     const { ctx, w, h } = canv.chart;
     if (!w) return;
@@ -376,6 +393,21 @@
     const pts = S.hist.filter((p) => p.t <= tNow).map((p) => ({ t: p.t, v: p.v }));
     pts.push({ t: tNow, v: disp });
 
+    // Offline stretches are squeezed to a short break, so days without data do not flatten the line.
+    const gaps = pauses(pts);
+    const offMs = gaps.reduce((a, [g0, g1]) => a + g1 - g0, 0);
+    const keep = Math.max(60e3, (tNow - t0 - offMs) * 0.02);
+    const axis = (t) => {
+      let cut = 0;
+      for (const [g0, g1] of gaps) {
+        if (t >= g1) cut += g1 - g0 - keep;
+        else if (t > g0) return g0 - cut + ((t - g0) / (g1 - g0)) * keep;
+        else break;
+      }
+      return t - cut;
+    };
+    const axSpan = axis(tNow) - t0;
+
     const start = S.startUsd;
     let lo = start, hi = start;
     for (const p of pts) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; }
@@ -384,7 +416,7 @@
     hi += span * 0.1;
 
     const padL = 8, padR = 18, padT = 16, padB = 8;
-    const X = (t) => padL + ((t - t0) / (tNow - t0)) * (w - padL - padR);
+    const X = (t) => padL + ((axis(t) - t0) / axSpan) * (w - padL - padR);
     const Y = (v) => padT + (1 - (v - lo) / (hi - lo)) * (h - padT - padB);
 
     ctx.lineWidth = 1;
@@ -403,6 +435,24 @@
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.fillText('start ' + money(start, start % 1 ? 2 : 0), CHART_LABEL_X, yb + 3);
+
+    // Mark each offline break; label it when there is room.
+    ctx.textAlign = 'center';
+    let lastLabelX = -Infinity;
+    for (const [g0, g1] of gaps) {
+      const gx = Math.round((X(g0) + X(g1)) / 2) + 0.5;
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, h); ctx.stroke();
+      ctx.setLineDash([]);
+      const txt = 'offline ' + dur(g1 - g0);
+      const tw = ctx.measureText(txt).width;
+      if (gx - tw / 2 > lastLabelX + 8 && gx - tw / 2 > 0 && gx + tw / 2 < w) {
+        ctx.fillText(txt, gx, 2);
+        lastLabelX = gx + tw / 2;
+      }
+    }
+    ctx.textAlign = 'left';
 
     const xs = pts.map((p) => X(p.t));
     const ys = pts.map((p) => Y(p.v));
